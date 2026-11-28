@@ -80,6 +80,14 @@ Unit `4` was previously used for fan RPM and is now reused as `SSD Lifetime`. Fa
 
 ---
 
+## TLS certificate
+
+iLO ships with a self-signed certificate, so by default the plugin does not verify it. To verify the connection, export the iLO certificate (or the CA that signed it) as a PEM file on the Domoticz server and enter its full path in **CA certificate file**. The hostname in **IP Address / Hostname** must then match the certificate.
+
+Tip: use a dedicated iLO account with only the rights the plugin needs (Login, plus Configure iLO Settings for the fan/thermal/power controls) instead of Administrator.
+
+---
+
 ## Fan Settings
 
 ### Minimum Fan Speed
@@ -124,6 +132,8 @@ It updates this Redfish field:
 }
 ```
 
+Changes are sent in the background, so Domoticz stays responsive while iLO processes them. The plugin remembers which Redfish path and field your iLO accepted, so later changes need a single request.
+
 After changing `Thermal Configuration`, iLO may restart or temporarily stop responding. The plugin therefore skips the immediate refresh after a successful change. The next normal poll will update the device state again.
 
 ### Power Regulator
@@ -160,6 +170,16 @@ Depending on the server model and firmware, this setting may be staged by iLO an
 - **Thermal Configuration changed, then iLO is briefly unreachable** - This can happen because iLO applies the setting and restarts or reloads its management interface. Wait for the next poll interval.
 - **Power Regulator changed, but the server behavior does not change immediately** - BIOS power regulator changes may require a server reboot before becoming active.
 - Enable **Debug** in the hardware settings for detailed Redfish request and response logging.
+
+---
+
+## Tests
+
+The tests use a fake Domoticz module and a fake Redfish library that simulates an iLO in memory, so no server is needed:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ---
 
