@@ -101,7 +101,16 @@ class TestPolling(PluginTestCase):
         self.assertEqual(nvalue("OK"), 1)
         self.assertEqual(nvalue("Warning"), 3)
         self.assertEqual(nvalue("Critical"), 4)
-        self.assertEqual(nvalue("Unknown"), 3)
+        self.assertEqual(nvalue("Degraded"), 3)
+        self.assertEqual(nvalue("Unknown"), 0)
+        self.assertEqual(nvalue(None), 0)
+
+    def test_missing_health_is_grey_not_orange(self):
+        ILO["system_health"] = None
+        self.plugin._plugin._connect_and_update()
+        self.settle()
+        self.assertEqual(self.devices[UNIT_HEALTH].nValue, 0)
+        self.assertEqual(self.devices[UNIT_HEALTH].sValue, "Unknown")
 
     def test_deleted_device_does_not_stop_other_updates(self):
         del self.devices[UNIT_HEALTH]

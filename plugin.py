@@ -341,9 +341,12 @@ class BasePlugin:
 
     def _health_nvalue(self, health):
         """Map a Redfish Status.Health value to a Domoticz alert nValue:
-        OK = 1 (green), Critical = 4 (red), Warning or anything unrecognized
-        = 3 (orange), so an unknown status is never shown as OK."""
-        normalized = str(health).strip().upper()
+        OK = 1 (green), Critical = 4 (red), Warning or any other reported
+        status = 3 (orange). A missing status (iLO 4 often has none) is
+        0 (grey): unknown, but not a warning that never goes away."""
+        normalized = "" if health is None else str(health).strip().upper()
+        if normalized in ("", "UNKNOWN", "NONE", "N/A"):
+            return 0
         if normalized == "OK":
             return 1
         if normalized == "CRITICAL":
@@ -1011,7 +1014,7 @@ class BasePlugin:
                 "power_state":  system.get("PowerState", "Unknown"),
                 "serial":       system.get("SerialNumber", "Unknown"),
                 "model_str":    model_str,
-                "health":       system.get("Status", {}).get("Health", "Unknown"),
+                "health":       system.get("Status", {}).get("Health") or "Unknown",
             }
         except Exception as err:
             self._section_failed(bundle, "system", err)
