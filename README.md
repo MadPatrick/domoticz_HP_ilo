@@ -80,6 +80,14 @@ Unit `4` was previously used for fan RPM and is now reused as `SSD Lifetime`. Fa
 
 ---
 
+## TLS certificate
+
+iLO ships with a self-signed certificate, so by default the plugin does not verify it. To verify the connection, export the iLO certificate (or the CA that signed it) as a PEM file on the Domoticz server and enter its full path in **CA certificate file**. The hostname in **IP Address / Hostname** must then match the certificate.
+
+Tip: use a dedicated iLO account with only the rights the plugin needs (Login, plus Configure iLO Settings for the fan/thermal/power controls) instead of Administrator.
+
+---
+
 ## Fan Settings
 
 ### Minimum Fan Speed
@@ -123,6 +131,8 @@ It updates this Redfish field:
   }
 }
 ```
+
+Changes are sent in the background, so Domoticz stays responsive while iLO processes them. The plugin remembers which Redfish path and field your iLO accepted, so later changes need a single request.
 
 After changing `Thermal Configuration`, iLO may restart or temporarily stop responding. The plugin therefore skips the immediate refresh after a successful change. The next normal poll will update the device state again.
 
