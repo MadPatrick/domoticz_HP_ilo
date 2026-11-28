@@ -173,6 +173,16 @@ Depending on the server model and firmware, this setting may be staged by iLO an
 
 ---
 
+## Tests
+
+The tests use a fake Domoticz module and a fake Redfish library that simulates an iLO in memory, so no server is needed:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+---
+
 ## License
 
 This project was ported from the [Home Assistant HP iLO integration](https://www.home-assistant.io/integrations/hp_ilo).
