@@ -2,13 +2,13 @@
 HP Integrated Lights-Out (iLO) - Domoticz Python Plugin
 
 Author: MadPatrick
-Version: 1.3.0
+Version: 1.3.1
 
 <plugin key="hp_ilo" name="HP Integrated Lights-Out (iLO)" author="MadPatrick"
-        version="1.3.0" externallink="https://github.com/MadPatrick/domoticz_hp_ilo">
+        version="1.3.1" externallink="https://github.com/MadPatrick/domoticz_hp_ilo">
     <description>
         <h2>HP Integrated Lights-Out (iLO)</h2>
-        <p><strong>Version:</strong> 1.3.0</p>
+        <p><strong>Version:</strong> 1.3.1</p>
         <p>Monitors and configures an HPE server through the iLO Redfish API.</p>
         <h3>Features</h3>
         <ul>
@@ -63,6 +63,8 @@ UNIT_MODEL       = 11
 UNIT_MIN_FAN_SPEED = 12
 UNIT_THERMAL_CONFIG = 13
 UNIT_POWER_REGULATOR = 14
+
+CONTROL_UNITS = (UNIT_MIN_FAN_SPEED, UNIT_THERMAL_CONFIG, UNIT_POWER_REGULATOR)
 
 THERMAL_CONFIG_SELECTOR_STYLE = "1"
 POWER_REGULATOR_SELECTOR_STYLE = "1"
@@ -193,6 +195,27 @@ class RedfishILO:
             pass
 
 
+def _describe_error(err):
+    """Readable text for an exception. python-redfish-library raises
+    RetriesExhaustedError() without a message when iLO is unreachable or the
+    TLS handshake fails; the real reason is in __cause__."""
+    message = str(err).strip()
+    if message:
+        return message
+    text = type(err).__name__
+    cause = err.__cause__ or err.__context__
+    if cause is not None and cause is not err:
+        text += ": " + _describe_error(cause)
+    return text
+
+
+def _is_http_answer(err):
+    """True when iLO actually answered with an HTTP status (our get/patch
+    wrappers put "HTTP <code>" in the message); False for a connection
+    error, a timeout or a TLS failure."""
+    return "HTTP " in str(err)
+
+
 def _is_auth_error(err):
     """True for an expired/invalid Redfish session (HTTP 401)."""
     return "HTTP 401" in str(err)
@@ -305,6 +328,12 @@ class BasePlugin:
         self._poll_lock = threading.Lock()
         self._poll_queued = False
 
+        # Last poll error that was logged, so a lasting outage is logged once
+        # and its end is logged as "restored". Main thread only.
+        self._last_poll_error = None
+        # Last pending BIOS Power Regulator value that was logged. Main thread only.
+        self._logged_pending_power_regulator = None
+
         # Commands received before Parameters was ready, queued for retry on
         # the next onHeartbeat tick(s). Each entry: (Unit, Command, Level, Color, first_seen_ts).
         self._pending_commands = []
@@ -321,6 +350,12 @@ class BasePlugin:
         right before a full Domoticz restart) before this plugin's own Start()
         sequence has finished injecting Parameters."""
         return globals().get('Parameters', {})
+
+    def _wlog(self, message):
+        """Log from the worker thread. The message goes to the main thread
+        through _result_queue, so the worker never calls Domoticz.* itself
+        (it may still be running while the plugin is being unloaded)."""
+        self._result_queue.put(("log", message))
 
     def _feature_blocked(self, supported_attr, retry_attr):
         """Return True if a control feature is currently known-unsupported and still
@@ -364,10 +399,14 @@ class BasePlugin:
                 force_new = True
 
         if force_new and self._rf is not None:
+            if self._stop_event.is_set():
+                raise Exception("plugin stopping")
             self._rf.logout()
             self._rf = None
 
         if self._rf is None:
+            if self._stop_event.is_set():
+                raise Exception("plugin stopping")
             parameters = self._parameters
             if not parameters:
                 raise RuntimeError(
@@ -396,7 +435,7 @@ class BasePlugin:
                 if not _should_reconnect(first_err) or self._stop_event.is_set():
                     raise
                 if self.debug:
-                    Domoticz.Log("Redfish call failed, reconnecting once: {}".format(first_err))
+                    self._wlog("Redfish call failed, reconnecting once: {}".format(_describe_error(first_err)))
                 rf = self._get_redfish_client(force_new=True)
                 return action(rf)
 
@@ -502,11 +541,17 @@ class BasePlugin:
             Domoticz.Log("Created device: Power Regulator")
 
     def _update_device(self, unit, value, nvalue=0):
-        """Update a device if it exists (the user may have deleted it)."""
+        """Update a device if it exists (the user may have deleted it).
+        The controls (dimmer and selectors) are only updated when their value
+        changes: every Update() of a switch fires the event system and adds a
+        switch-log entry. Sensors are always updated so they don't time out."""
         devices = self._devices
         if unit not in devices:
             return
-        devices[unit].Update(nValue=nvalue, sValue=str(value))
+        device = devices[unit]
+        if unit in CONTROL_UNITS and device.nValue == nvalue and device.sValue == str(value):
+            return
+        device.Update(nValue=nvalue, sValue=str(value))
         if self.debug:
             Domoticz.Log("Updated unit {} = {}".format(unit, value))
 
@@ -670,7 +715,7 @@ class BasePlugin:
         level = self._clamp_percent(percent) if percent is not None else None
         if level is None:
             return
-        self._update_device(UNIT_MIN_FAN_SPEED, level, nvalue=2)
+        self._update_device(UNIT_MIN_FAN_SPEED, level, nvalue=2 if level > 0 else 0)
 
     def _update_selector_from_ilo(self, unit, value):
         if value is None:
@@ -721,12 +766,12 @@ class BasePlugin:
                         bundle = self._with_redfish(self._gather_all_sections)
                         self._result_queue.put(("poll", bundle))
                     except Exception as err:
-                        self._result_queue.put(("error", str(err)))
+                        self._result_queue.put(("error", _describe_error(err)))
                 elif job[0] == "command":
                     self._result_queue.put(self._run_command(job))
             except Exception as err:
                 # Never let one bad job kill the worker thread.
-                self._result_queue.put(("error", "worker: {}".format(err)))
+                self._result_queue.put(("error", "worker: {}".format(_describe_error(err))))
 
     def _run_command(self, job):
         """Worker thread: perform one PATCH command and describe the outcome."""
@@ -747,7 +792,7 @@ class BasePlugin:
                 self._with_redfish(lambda rf: self._set_power_regulator(rf, value))
             return ("command_ok", unit, job[4], None)
         except Exception as err:
-            return ("command_failed", unit, previous_level, str(err))
+            return ("command_failed", unit, previous_level, _describe_error(err))
 
     # --- Results (main thread) ---
 
@@ -758,10 +803,21 @@ class BasePlugin:
             except queue.Empty:
                 break
             kind = result[0]
-            if kind == "poll":
+            if kind == "log":
+                Domoticz.Log(result[1])
+            elif kind == "poll":
+                if self._last_poll_error is not None:
+                    Domoticz.Log("Redfish connection restored")
+                    self._last_poll_error = None
                 self._apply_all_sections(result[1])
             elif kind == "error":
-                Domoticz.Error("Redfish connection error: {}".format(result[1]))
+                # Log a lasting outage once (and again if the reason changes),
+                # not every poll interval.
+                if result[1] != self._last_poll_error:
+                    Domoticz.Error("Redfish connection error: {}".format(result[1]))
+                elif self.debug:
+                    Domoticz.Log("Redfish connection still failing: {}".format(result[1]))
+                self._last_poll_error = result[1]
             elif kind == "command_ok":
                 self._apply_command_ok(result[1], result[2], result[3])
             elif kind == "command_failed":
@@ -848,13 +904,16 @@ class BasePlugin:
                     continue
                 try:
                     rf.patch(path, payload)
-                    Domoticz.Log("iLO accepted {} update via {}".format(feature, path))
+                    self._wlog("iLO accepted {} update via {}".format(feature, path))
                     return
                 except Exception as err:
-                    if _is_auth_error(err):
+                    # 401 -> reconnect; no HTTP answer at all -> iLO is
+                    # unreachable, which says nothing about whether the
+                    # setting is writable. Both go up to _with_redfish.
+                    if _is_auth_error(err) or not _is_http_answer(err):
                         raise
                     if self.debug:
-                        Domoticz.Log("Cached {} PATCH failed on {} with {}: {}".format(feature, path, self._json_for_log(payload), err))
+                        self._wlog("Cached {} PATCH failed on {} with {}: {}".format(feature, path, self._json_for_log(payload), err))
             self._patch_cache.pop(feature, None)
 
         errors = []
@@ -865,28 +924,28 @@ class BasePlugin:
                 try:
                     rf.patch(path, payload)
                     self._patch_cache[feature] = (path, shape)
-                    Domoticz.Log("iLO accepted {} update via {}".format(feature, path))
+                    self._wlog("iLO accepted {} update via {}".format(feature, path))
                     return
                 except Exception as err:
-                    if _is_auth_error(err):
+                    if _is_auth_error(err) or not _is_http_answer(err):
                         raise
                     errors.append(str(err))
                     if self.debug:
-                        Domoticz.Log("{} PATCH failed on {} with {}: {}".format(feature, path, self._json_for_log(payload), err))
+                        self._wlog("{} PATCH failed on {} with {}: {}".format(feature, path, self._json_for_log(payload), err))
         raise Exception("{} update not accepted by this iLO Redfish interface ({})".format(feature, "; ".join(errors)))
 
     def _thermal_targets(self, rf):
         targets, thermal = self._settings_targets(rf, "Chassis", "/Thermal", "")
         if self.debug:
-            Domoticz.Log("Thermal setting patch targets: {}".format(", ".join(targets)))
-            Domoticz.Log("Thermal OEM HPE data: {}".format(self._json_for_log(self._get_hpe_oem(thermal))))
+            self._wlog("Thermal setting patch targets: {}".format(", ".join(targets)))
+            self._wlog("Thermal OEM HPE data: {}".format(self._json_for_log(self._get_hpe_oem(thermal))))
         return targets
 
     def _bios_targets(self, rf):
         targets, bios = self._settings_targets(rf, "Systems", "/Bios", "/Settings")
         if self.debug:
-            Domoticz.Log("BIOS setting patch targets: {}".format(", ".join(targets)))
-            Domoticz.Log("BIOS attributes: {}".format(self._json_for_log(bios.get("Attributes", {}))))
+            self._wlog("BIOS setting patch targets: {}".format(", ".join(targets)))
+            self._wlog("BIOS attributes: {}".format(self._json_for_log(bios.get("Attributes", {}))))
         return targets
 
     @staticmethod
@@ -982,7 +1041,7 @@ class BasePlugin:
         readable without authentication, so the first GET alone can't tell."""
         if _is_auth_error(err):
             raise err
-        bundle[name + "_error"] = str(err)
+        bundle[name + "_error"] = _describe_error(err)
 
     def _gather_all_sections(self, rf):
         """Worker thread. Does ONLY the blocking rf.get(...) calls for each
@@ -995,9 +1054,9 @@ class BasePlugin:
         managers_path = root.get("Managers", {}).get("@odata.id", "/redfish/v1/Managers")
 
         if self.debug:
-            Domoticz.Log("Systems:  {}".format(systems_path))
-            Domoticz.Log("Chassis:  {}".format(chassis_path))
-            Domoticz.Log("Managers: {}".format(managers_path))
+            self._wlog("Systems:  {}".format(systems_path))
+            self._wlog("Chassis:  {}".format(chassis_path))
+            self._wlog("Managers: {}".format(managers_path))
 
         bundle = {}
         system_uri = None
@@ -1028,6 +1087,18 @@ class BasePlugin:
                 system_uri = self._get_first_member_uri(rf, systems_path)
             bios = rf.get(system_uri.rstrip("/") + "/Bios")
             bundle["power_regulator_value"] = self._get_bios_attribute_value(bios, POWER_REGULATOR_KEYS)
+            # A new Power Regulator mode sits in the BIOS settings object until
+            # the server reboots; read it so the selector doesn't jump back.
+            settings_uri = bios.get("@Redfish.Settings", {}).get("SettingsObject", {}).get("@odata.id")
+            if settings_uri:
+                try:
+                    settings = rf.get(settings_uri)
+                    bundle["power_regulator_pending"] = self._get_bios_attribute_value(settings, POWER_REGULATOR_KEYS)
+                except Exception as err:
+                    if _is_auth_error(err):
+                        raise
+                    if self.debug:
+                        self._wlog("BIOS settings {} read error: {}".format(settings_uri, _describe_error(err)))
         except Exception as err:
             self._section_failed(bundle, "power_regulator", err)
 
@@ -1111,11 +1182,11 @@ class BasePlugin:
                     if _is_auth_error(err):
                         raise
                     if self.debug:
-                        Domoticz.Log("Storage controller {} read error: {}".format(uri, err))
+                        self._wlog("Storage controller {} read error: {}".format(uri, err))
                     continue
                 controllers.append({
                     "name":   ctrl.get("Name", "Controller"),
-                    "status": ctrl.get("Status", {}).get("Health", "Unknown"),
+                    "status": (ctrl.get("Status") or {}).get("Health") or "Unknown",
                 })
                 for drive_ref in ctrl.get("Drives", []):
                     drive_uri = drive_ref.get("@odata.id")
@@ -1129,7 +1200,7 @@ class BasePlugin:
                         if _is_auth_error(err):
                             raise
                         if self.debug:
-                            Domoticz.Log("Drive {} read error: {}".format(drive_uri, err))
+                            self._wlog("Drive {} read error: {}".format(drive_uri, err))
                         continue
                     capacity = drive.get("CapacityBytes", 0)
                     media    = drive.get("MediaType", "Unknown")
@@ -1174,7 +1245,19 @@ class BasePlugin:
 
         # Power Regulator
         if "power_regulator_value" in bundle:
-            self._update_selector_from_ilo(UNIT_POWER_REGULATOR, bundle["power_regulator_value"])
+            active = bundle["power_regulator_value"]
+            pending = bundle.get("power_regulator_pending")
+            options = POWER_REGULATOR_OPTIONS
+            if (pending is not None and active is not None and
+                    _option_value_to_level(options, pending) is not None and
+                    _option_value_to_level(options, pending) != _option_value_to_level(options, active)):
+                if pending != self._logged_pending_power_regulator:
+                    Domoticz.Log("Power regulator {} is pending; it becomes active after a server reboot (now {})".format(pending, active))
+                    self._logged_pending_power_regulator = pending
+                self._update_selector_from_ilo(UNIT_POWER_REGULATOR, pending)
+            else:
+                self._logged_pending_power_regulator = None
+                self._update_selector_from_ilo(UNIT_POWER_REGULATOR, active)
         elif "power_regulator_error" in bundle and self.debug:
             Domoticz.Log("Power regulator read error: {}".format(bundle["power_regulator_error"]))
 
@@ -1224,6 +1307,9 @@ class BasePlugin:
                     else:
                         ok.append(ctrl["name"])
                 if bad:
+                    # Only unknown statuses (grey) and no real warning: grey, not green.
+                    if worst_nvalue < 3:
+                        worst_nvalue = 0
                     self._update_device(UNIT_STORAGE, " | ".join(bad), nvalue=worst_nvalue)
                 elif ok:
                     self._update_device(UNIT_STORAGE, "OK: {}".format(", ".join(ok)), nvalue=1)
