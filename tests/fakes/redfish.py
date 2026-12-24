@@ -21,6 +21,11 @@ def reset():
         "min_fan": 20,
         "thermal": "OptimalCooling",
         "power_regulator": "DynamicPowerSavings",
+        # BIOS settings object: a new value waits here until a reboot.
+        "power_regulator_pending": None,
+        # Set to an exception instance to simulate an unreachable iLO.
+        "fail_get": None,
+        "fail_patch": None,
         "system_health": "OK",
     })
 
@@ -50,6 +55,9 @@ def _tree():
         "/redfish/v1/Systems/1/Bios": {
             "Attributes": {"PowerRegulator": ILO["power_regulator"]},
             "@Redfish.Settings": {"SettingsObject": {"@odata.id": "/redfish/v1/Systems/1/Bios/Settings/"}},
+        },
+        "/redfish/v1/Systems/1/Bios/Settings/": {
+            "Attributes": {"PowerRegulator": ILO["power_regulator_pending"] or ILO["power_regulator"]},
         },
         "/redfish/v1/Chassis/": {"Members": [{"@odata.id": "/redfish/v1/Chassis/1/"}]},
         "/redfish/v1/Chassis/1/Thermal": {
@@ -94,6 +102,8 @@ class Client:
 
     def get(self, path):
         time.sleep(ILO["delay"])
+        if ILO["fail_get"] is not None:
+            raise ILO["fail_get"]
         tree = _tree()
         if path == "/redfish/v1/":
             return Response(200, tree[path])  # service root needs no session
@@ -103,6 +113,8 @@ class Client:
 
     def patch(self, path, body=None):
         ILO["patches"].append((path, body))
+        if ILO["fail_patch"] is not None:
+            raise ILO["fail_patch"]
         if self.session not in ILO["valid_sessions"]:
             return Response(401)
         hpe = body.get("Oem", {}).get("Hpe", {})
@@ -113,10 +125,24 @@ class Client:
             ILO["thermal"] = "IncreasedCooling"
             return Response(200)
         if path == "/redfish/v1/Systems/1/Bios/Settings/" and body.get("Attributes", {}).get("PowerRegulator") == "OSControl":
-            ILO["power_regulator"] = "OSControl"
+            ILO["power_regulator_pending"] = "OSControl"  # active after reboot
             return Response(200)
         return Response(400, NOT_WRITABLE)
 
 
 def redfish_client(**kwargs):
     return Client(**kwargs)
+
+
+class RetriesExhaustedError(Exception):
+    """Like the real library: raised without a message, cause chained."""
+
+
+def unreachable():
+    try:
+        raise ConnectionError("Max retries exceeded (No route to host)")
+    except ConnectionError as cause:
+        try:
+            raise RetriesExhaustedError() from cause
+        except RetriesExhaustedError as err:
+            return err

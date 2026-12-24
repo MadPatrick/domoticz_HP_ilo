@@ -172,14 +172,61 @@ class TestCommands(PluginTestCase):
 
     def test_power_regulator_via_bios_settings(self):
         self.command(UNIT_POWER_REG, "Set Level", 40)
-        self.assertEqual(ILO["power_regulator"], "OSControl")
+        self.assertEqual(ILO["power_regulator_pending"], "OSControl")
         self.assertEqual(self.devices[UNIT_POWER_REG].sValue, "40")
         self.assertEqual(ILO["patches"][-1][0], "/redfish/v1/Systems/1/Bios/Settings/")
+
+    def test_pending_power_regulator_survives_poll(self):
+        self.command(UNIT_POWER_REG, "Set Level", 40)
+        self.assertEqual(ILO["power_regulator"], "DynamicPowerSavings", "active until reboot")
+        self.plugin._plugin._connect_and_update()
+        self.settle()
+        self.assertEqual(self.devices[UNIT_POWER_REG].sValue, "40")
+        self.assertTrue(any("pending" in m for kind, m in Domoticz.LOG if kind == "Log"))
+
+    def test_unreachable_ilo_during_command_keeps_feature(self):
+        ILO["fail_patch"] = redfish.unreachable()
+        self.command(UNIT_MIN_FAN, "Set Level", 40)
+        p = self.plugin._plugin
+        self.assertIsNot(p.min_fan_speed_supported, False, "a connection error is not 'read-only'")
+        self.assertLessEqual(len(ILO["patches"]), 2, "no search over all PATCH variants")
+        self.assertTrue(any("No route to host" in e for e in errors()), errors())
+        self.assertEqual(self.devices[UNIT_MIN_FAN].sValue, "20")
+
+        ILO["fail_patch"] = None
+        self.command(UNIT_MIN_FAN, "Set Level", 40)
+        self.assertEqual(ILO["min_fan"], 40)
 
     def test_command_with_expired_session_reconnects(self):
         ILO["valid_sessions"].clear()
         self.command(UNIT_MIN_FAN, "Set Level", 50)
         self.assertEqual(ILO["min_fan"], 50)
+
+
+class TestConnectionErrors(PluginTestCase):
+    def test_poll_error_has_text_and_is_logged_once(self):
+        ILO["fail_get"] = redfish.unreachable()
+        for _ in range(3):
+            self.plugin._plugin._connect_and_update()
+            self.settle()
+        poll_errors = [e for e in errors() if e.startswith("Redfish connection error")]
+        self.assertEqual(len(poll_errors), 1, poll_errors)
+        self.assertIn("RetriesExhaustedError", poll_errors[0])
+        self.assertIn("No route to host", poll_errors[0])
+
+        ILO["fail_get"] = None
+        self.plugin._plugin._connect_and_update()
+        self.settle()
+        self.assertIn(("Log", "Redfish connection restored"), Domoticz.LOG)
+
+    def test_unchanged_controls_are_not_updated(self):
+        dev = self.devices[UNIT_THERMAL]
+        calls = []
+        original = dev.Update
+        dev.Update = lambda **kw: (calls.append(kw), original(**kw))
+        self.plugin._plugin._connect_and_update()
+        self.settle()
+        self.assertEqual(calls, [])
 
 
 class TestOptionHelpers(unittest.TestCase):
@@ -199,6 +246,12 @@ class TestOptionHelpers(unittest.TestCase):
         self.assertTrue(self.m._should_reconnect(Exception("Connection refused")))
         self.assertFalse(self.m._should_reconnect(Exception("PATCH failed (HTTP 400): /x")))
         self.assertFalse(self.m._should_reconnect(Exception("x update not accepted by this iLO Redfish interface ()")))
+
+    def test_describe_error_uses_cause(self):
+        self.assertEqual(self.m._describe_error(Exception("boom")), "boom")
+        text = self.m._describe_error(redfish.unreachable())
+        self.assertTrue(text.startswith("RetriesExhaustedError: "), text)
+        self.assertIn("No route to host", text)
 
 
 class TestShutdownAndTls(unittest.TestCase):

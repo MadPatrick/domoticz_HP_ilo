@@ -82,7 +82,7 @@ Unit `4` was previously used for fan RPM and is now reused as `SSD Lifetime`. Fa
 
 ## TLS certificate
 
-iLO ships with a self-signed certificate, so by default the plugin does not verify it. To verify the connection, export the iLO certificate (or the CA that signed it) as a PEM file on the Domoticz server and enter its full path in **CA certificate file**. The hostname in **IP Address / Hostname** must then match the certificate.
+iLO ships with a self-signed certificate, so by default the plugin does not verify it. To verify the connection, export the iLO certificate (or the CA that signed it) as a PEM file on the Domoticz server and enter its full path in **CA certificate file**. The hostname in **IP Address / Hostname** must then match the certificate. If you connect by IP address, that address must be in the certificate as an IP SAN; the default self-signed iLO certificate often doesn't have one.
 
 Tip: use a dedicated iLO account with only the rights the plugin needs (Login, plus Configure iLO Settings for the fan/thermal/power controls) instead of Administrator.
 
@@ -159,7 +159,7 @@ PATCH /redfish/v1/Systems/1/Bios/Settings
 }
 ```
 
-Depending on the server model and firmware, this setting may be staged by iLO and may require a server reboot before it becomes active. The plugin updates the Domoticz selector immediately after iLO accepts the setting.
+Depending on the server model and firmware, this setting may be staged by iLO and may require a server reboot before it becomes active. The plugin updates the Domoticz selector immediately after iLO accepts the setting. Until the reboot, the selector keeps showing the pending mode and the log says which mode is still active.
 
 ---
 
